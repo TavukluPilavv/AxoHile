@@ -7,6 +7,8 @@ import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
 import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderContext;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.client.option.KeyBinding;
 import net.minecraft.client.render.RenderLayer;
 import net.minecraft.client.render.VertexConsumer;
@@ -20,7 +22,9 @@ import net.minecraft.item.AxeItem;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
 import net.minecraft.screen.slot.SlotActionType;
+import net.minecraft.text.Text;
 import net.minecraft.util.Hand;
+import net.minecraft.util.hit.EntityHitResult;
 import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Vec3d;
 import org.joml.Matrix4f;
@@ -68,6 +72,7 @@ public class AxoHileClient implements ClientModInitializer {
     public static int autoTotemHealth = 3;
     private static ItemStack savedOffhandStack = ItemStack.EMPTY;
     private static boolean restoredOffhand = true;
+    private static boolean totemEquippedByModule = false;
 
     // --- TEMA & HUD ---
     public static int themeColor = 0xFF5555FF;
@@ -159,10 +164,14 @@ public class AxoHileClient implements ClientModInitializer {
 
                 if (autoTotemEnabled) {
                     runAutoTotem(client);
+                } else if (totemEquippedByModule) {
+                    restoreOffhandAfterTotem(client);
                 }
+
                 if (elytraFlightEnabled) {
                     runElytraFlight(client);
                 }
+
                 if (killauraEnabled || triggerbotEnabled) {
                     runAdvancedCombat(client);
                 } else {
@@ -296,8 +305,9 @@ public class AxoHileClient implements ClientModInitializer {
 
         WorldRenderEvents.LAST.register(context -> {
             MinecraftClient client = MinecraftClient.getInstance();
-            if (client.player != null && client.world != null && (killauraEnabled || triggerbotEnabled)) {
-                LivingEntity target = getBestTarget(client, reach);
+            if (client.player != null && client.world != null && (killauraEnabled || triggerbotEnabled || elytraFlightEnabled)) {
+                double searchReach = elytraFlightEnabled ? Math.max(reach, elytraTargetRange) : reach;
+                LivingEntity target = getBestTarget(client, searchReach);
                 if (target != null) {
                     boolean inRange = client.player.distanceTo(target) <= reach;
                     renderTargetIndicator(context, target, inRange);
@@ -307,14 +317,12 @@ public class AxoHileClient implements ClientModInitializer {
     }
 
     private static float getCooldownThresholdForHitSpeed() {
-        // 0.0 -> 1.15 (daha geç), 5.5 -> 0.96 (Tam Hit), 10.0 -> 0.35 (çok seri)
         double delta = hitSpeed - 5.5;
         float threshold = (float) (0.96 - (delta * 0.061));
         return Math.max(0.35f, Math.min(1.15f, threshold));
     }
 
     private static int getTickIntervalForHitSpeed() {
-        // 0.0 ile 10.0 arası her 0.1 adımda net farklılık üretir (5.5 -> 0 ek bekleme, 0.0 -> 20 tick, 10.0 -> 0 tick)
         if (Math.abs(hitSpeed - 5.5) < 0.05) {
             return 0;
         }
@@ -336,6 +344,13 @@ public class AxoHileClient implements ClientModInitializer {
                 && !player.isGliding();
     }
 
+    private static boolean hasImpactDanger(PlayerEntity player) {
+        if (player == null) return false;
+        boolean fallingHigh = !player.isOnGround() && player.fallDistance > 3.5f && player.getVelocity().y < -0.35;
+        boolean elytraDive = player.isGliding() && player.getVelocity().y < -0.55;
+        return fallingHigh || elytraDive;
+    }
+
     private static void applyTargetLockWithoutInsideTrap(MinecraftClient client, LivingEntity target) {
         PlayerEntity player = client.player;
         if (player == null || target == null) return;
@@ -355,7 +370,6 @@ public class AxoHileClient implements ClientModInitializer {
         lockedTargetPitch = Math.max(-90.0f, Math.min(90.0f, targetPitch));
         hasLockedRotation = true;
 
-        // Hedefin içine girip sıkışmamak için güvenli mesafede (yaklaşık 1.45 - 2.15 blok) yumuşak yörünge/yaklaşma
         orbitAngle += 0.14f;
         if (orbitAngle > 360.0f) orbitAngle -= 360.0f;
 
@@ -371,7 +385,6 @@ public class AxoHileClient implements ClientModInitializer {
                 player.getZ() + (desiredZ - player.getZ()) * step
             );
         } else if (distToTarget < 1.15) {
-            // Hedefin içine girmeyi engellemek için hafifçe geri/yana açıl
             Vec3d away = player.getPos().subtract(target.getPos());
             double len = Math.sqrt(away.x * away.x + away.z * away.z);
             if (len > 0.001) {
@@ -383,8 +396,6 @@ public class AxoHileClient implements ClientModInitializer {
 
         boolean isFirstPerson = client.options.getPerspective().isFirstPerson();
         if (freeCameraEnabled && isFirstPerson) {
-            // 1. şahısta serbest kamera açıkken kamera oyuncunun parmak/ekran hareketinde kalsın;
-            // F5 görünümünde ise kafa/gövde rotasyonu hedefe dönsün
             player.setHeadYaw(lockedTargetYaw);
             player.setBodyYaw(lockedTargetYaw);
             return;
@@ -453,38 +464,80 @@ public class AxoHileClient implements ClientModInitializer {
         if (client.player == null || client.interactionManager == null) return;
 
         float thresholdHealth = autoTotemHealth * 2.0f;
-        if (client.player.getHealth() <= thresholdHealth) {
+        boolean lowHealth = client.player.getHealth() <= thresholdHealth;
+        boolean dangerBeforeImpact = hasImpactDanger(client.player);
+        boolean shouldEquipTotem = lowHealth || dangerBeforeImpact;
+
+        if (shouldEquipTotem) {
             if (!client.player.getOffHandStack().isOf(Items.TOTEM_OF_UNDYING)) {
-                savedOffhandStack = client.player.getOffHandStack().copy();
-                restoredOffhand = false;
+                if (!totemEquippedByModule) {
+                    savedOffhandStack = client.player.getOffHandStack().copy();
+                    restoredOffhand = false;
+                }
                 for (int i = 0; i < 36; i++) {
                     if (client.player.getInventory().getStack(i).isOf(Items.TOTEM_OF_UNDYING)) {
-                        client.interactionManager.clickSlot(client.player.playerScreenHandler.syncId, i < 9 ? i + 36 : i, 0, SlotActionType.PICKUP, client.player);
+                        int slotId = i < 9 ? i + 36 : i;
+                        client.interactionManager.clickSlot(client.player.playerScreenHandler.syncId, slotId, 0, SlotActionType.PICKUP, client.player);
                         client.interactionManager.clickSlot(client.player.playerScreenHandler.syncId, 45, 0, SlotActionType.PICKUP, client.player);
-                        client.interactionManager.clickSlot(client.player.playerScreenHandler.syncId, i < 9 ? i + 36 : i, 0, SlotActionType.PICKUP, client.player);
+                        client.interactionManager.clickSlot(client.player.playerScreenHandler.syncId, slotId, 0, SlotActionType.PICKUP, client.player);
+                        totemEquippedByModule = true;
                         break;
                     }
+                }
+            } else {
+                totemEquippedByModule = true;
+            }
+        } else if (totemEquippedByModule) {
+            // Totem patlamış olsun (offhand boş/değişmiş) ya da patlamamış olsun, önceki eşyaya dön
+            restoreOffhandAfterTotem(client);
+        }
+    }
+
+    private static void restoreOffhandAfterTotem(MinecraftClient client) {
+        if (client.player == null || client.interactionManager == null) return;
+
+        if (!restoredOffhand && !savedOffhandStack.isEmpty()) {
+            int matchingSlot = -1;
+            int emptySlot = -1;
+
+            for (int i = 0; i < 36; i++) {
+                ItemStack current = client.player.getInventory().getStack(i);
+                if (matchingSlot == -1 && ItemStack.areItemsAndComponentsEqual(current, savedOffhandStack)) {
+                    matchingSlot = i;
+                } else if (emptySlot == -1 && current.isEmpty()) {
+                    emptySlot = i;
                 }
             }
-        } else {
-            if (!restoredOffhand && !savedOffhandStack.isEmpty()) {
-                for (int i = 0; i < 36; i++) {
-                    if (client.player.getInventory().getStack(i).isEmpty()) {
-                        client.interactionManager.clickSlot(client.player.playerScreenHandler.syncId, 45, 0, SlotActionType.PICKUP, client.player);
-                        client.interactionManager.clickSlot(client.player.playerScreenHandler.syncId, i < 9 ? i + 36 : i, 0, SlotActionType.PICKUP, client.player);
-                        restoredOffhand = true;
-                        savedOffhandStack = ItemStack.EMPTY;
-                        break;
-                    }
-                }
+
+            if (matchingSlot != -1) {
+                int slotId = matchingSlot < 9 ? matchingSlot + 36 : matchingSlot;
+                client.interactionManager.clickSlot(client.player.playerScreenHandler.syncId, slotId, 0, SlotActionType.PICKUP, client.player);
+                client.interactionManager.clickSlot(client.player.playerScreenHandler.syncId, 45, 0, SlotActionType.PICKUP, client.player);
+                client.interactionManager.clickSlot(client.player.playerScreenHandler.syncId, slotId, 0, SlotActionType.PICKUP, client.player);
+            } else if (emptySlot != -1 && !client.player.getOffHandStack().isEmpty()) {
+                int slotId = emptySlot < 9 ? emptySlot + 36 : emptySlot;
+                client.interactionManager.clickSlot(client.player.playerScreenHandler.syncId, 45, 0, SlotActionType.PICKUP, client.player);
+                client.interactionManager.clickSlot(client.player.playerScreenHandler.syncId, slotId, 0, SlotActionType.PICKUP, client.player);
             }
         }
+
+        restoredOffhand = true;
+        savedOffhandStack = ItemStack.EMPTY;
+        totemEquippedByModule = false;
     }
 
     private static void runAdvancedCombat(MinecraftClient client) {
         if (client.player == null || client.interactionManager == null) return;
 
-        LivingEntity target = getBestTarget(client, reach);
+        LivingEntity target;
+        if (killauraEnabled || elytraFlightEnabled) {
+            double searchReach = elytraFlightEnabled ? Math.max(reach, elytraTargetRange) : reach;
+            target = getBestTarget(client, searchReach);
+        } else {
+            // TriggerBot tek başına aktifken kendi kendine hedef seçmez; yalnızca nişan alınan canlı hedefi kontrol eder
+            target = getCrosshairLivingTarget(client, reach);
+        }
+
         if (target == null) {
             restorePreviousItem(client);
             fullHitJumpingPhase = false;
@@ -492,8 +545,14 @@ public class AxoHileClient implements ClientModInitializer {
             return;
         }
 
-        if (targetLockEnabled) {
+        if ((killauraEnabled || elytraFlightEnabled) && targetLockEnabled) {
             applyTargetLockWithoutInsideTrap(client, target);
+        }
+
+        boolean inAttackReach = client.player.distanceTo(target) <= reach;
+        if (!inAttackReach) {
+            restorePreviousItem(client);
+            return;
         }
 
         boolean targetIsBlocking = target.isUsingItem() && target.getActiveItem().isOf(Items.SHIELD);
@@ -518,15 +577,9 @@ public class AxoHileClient implements ClientModInitializer {
         boolean onlyJumpMode = triggerbotHitOnlyWhenJumping;
 
         if (fullHitEnabled) {
-            if (client.player.isOnGround() && cooldownPassed && !fullHitJumpingPhase) {
-                client.player.jump();
-                fullHitJumpingPhase = true;
-                return;
-            }
+            // Full Hit açıkken sistem kendisi zıplamaz; oyuncu zıpladığında düşüşte vurma hızına göre vurur
             if (isFallingCrit && cooldownPassed) {
                 executeAttack(client, target);
-                fullHitJumpingPhase = false;
-            } else if (client.player.isOnGround() && hitTickCooldown <= 0 && cooldownProgress >= 1.0f) {
                 fullHitJumpingPhase = false;
             }
             return;
@@ -535,7 +588,6 @@ public class AxoHileClient implements ClientModInitializer {
         fullHitJumpingPhase = false;
 
         if (criticalHitEnabled) {
-            // Critical Hit açıkken: zıpladığında düşüşte otomatik kritik vuruş yap; yerdeyken zıplamıyorsa vurma
             if (isFallingCrit && cooldownPassed) {
                 executeAttack(client, target);
             }
@@ -544,19 +596,11 @@ public class AxoHileClient implements ClientModInitializer {
 
         if (triggerbotEnabled && !killauraEnabled) {
             if (onlyJumpMode) {
-                // Sadece zıplarken: yerdeyken zıplayıp düşerken tam kritik vuruş yap
-                if (client.player.isOnGround() && cooldownPassed) {
-                    client.player.jump();
-                    return;
-                }
                 if (isFallingCrit && cooldownPassed) {
                     executeAttack(client, target);
                 }
             } else {
-                // "Zıplamadan da" açıkken: yerdeyken de zıplıyormuş gibi vuruş yap, havadayken de kritik vur
-                if (isFallingCrit && cooldownPassed) {
-                    executeAttack(client, target);
-                } else if (client.player.isOnGround() && cooldownPassed) {
+                if (cooldownPassed) {
                     executeAttack(client, target);
                 }
             }
@@ -570,10 +614,20 @@ public class AxoHileClient implements ClientModInitializer {
             return;
         }
 
-        // Normal AttackAura: yerdeyken zıplamadan, hitSpeed ayarına göre düzenli vuruş yapar
         if (cooldownPassed) {
             executeAttack(client, target);
         }
+    }
+
+    private static LivingEntity getCrosshairLivingTarget(MinecraftClient client, double range) {
+        if (client.player == null || !(client.crosshairTarget instanceof EntityHitResult hit)) return null;
+        Entity entity = hit.getEntity();
+        if (entity instanceof LivingEntity living && living != client.player && living.isAlive() && !living.isSpectator()) {
+            if (client.player.distanceTo(living) <= range) {
+                return living;
+            }
+        }
+        return null;
     }
 
     private static void executeAttack(MinecraftClient client, LivingEntity target) {
@@ -684,18 +738,7 @@ public class AxoHileClient implements ClientModInitializer {
     private static void runElytraFlight(MinecraftClient client) {
         if (client.player == null || client.world == null || client.interactionManager == null) return;
 
-        LivingEntity target = null;
-        double closestDist = (double) elytraTargetRange;
-
-        for (Entity entity : client.world.getEntities()) {
-            if (entity instanceof LivingEntity && entity != client.player && entity.isAlive() && !entity.isSpectator()) {
-                double dist = client.player.distanceTo(entity);
-                if (dist < closestDist) {
-                    closestDist = dist;
-                    target = (LivingEntity) entity;
-                }
-            }
-        }
+        LivingEntity target = getBestTarget(client, (double) elytraTargetRange);
 
         if (target != null && targetLockEnabled) {
             aimAtTargetSmooth(client, client.player, target, elytraBypassType);
@@ -704,6 +747,10 @@ public class AxoHileClient implements ClientModInitializer {
         int tickInterval = Math.max(2, 22 - (autoFireworkSpeed * 2));
         if ((client.player.isGliding() || client.player.fallDistance > 0.4f) && client.player.age % tickInterval == 0) {
             useFireworkAnywhere(client);
+        }
+
+        if (target != null && killauraEnabled && client.player.distanceTo(target) <= reach) {
+            runAdvancedCombat(client);
         }
     }
 
@@ -777,5 +824,32 @@ public class AxoHileClient implements ClientModInitializer {
         if (value < -180.0F) value += 360.0F;
         return value;
     }
-}
 
+    public static final class AxoHileMenuScreen extends Screen {
+        public AxoHileMenuScreen() {
+            super(Text.literal("AxoHile Menu"));
+        }
+
+        @Override
+        public void render(DrawContext context, int mouseX, int mouseY, float delta) {
+            int w = 220;
+            int h = 160;
+            int left = (width - w) / 2;
+            int top = (height - h) / 2;
+
+            context.fill(left, top, left + w, top + h, 0xE60B1020);
+            context.drawTextWithShadow(textRenderer, "§bAxoHile §7(ESC ile kapat)", left + 12, top + 12, 0xFFFFFF);
+            context.drawTextWithShadow(textRenderer, "KillAura: " + (killauraEnabled ? "§aAÇIK" : "§cKAPALI"), left + 12, top + 34, 0xFFFFFF);
+            context.drawTextWithShadow(textRenderer, "TriggerBot: " + (triggerbotEnabled ? "§aAÇIK" : "§cKAPALI"), left + 12, top + 50, 0xFFFFFF);
+            context.drawTextWithShadow(textRenderer, "ElytraTarget: " + (elytraFlightEnabled ? "§aAÇIK" : "§cKAPALI"), left + 12, top + 66, 0xFFFFFF);
+            context.drawTextWithShadow(textRenderer, "AutoTotem: " + (autoTotemEnabled ? "§aAÇIK" : "§cKAPALI"), left + 12, top + 82, 0xFFFFFF);
+            context.drawTextWithShadow(textRenderer, "FullHit: " + (fullHitEnabled ? "§aAÇIK" : "§cKAPALI"), left + 12, top + 98, 0xFFFFFF);
+            super.render(context, mouseX, mouseY, delta);
+        }
+
+        @Override
+        public boolean shouldPause() {
+            return false;
+        }
+    }
+}
